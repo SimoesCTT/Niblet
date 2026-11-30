@@ -10,7 +10,10 @@ data class Bookmark(
     val page: Int,
     val seriesTitle: String,
     val sourceId: String,
-    val at: Long
+    val at: Long,
+    val chapterUri: String = "",
+    val seriesId: String = "",
+    val legacyChapterId: String = ""
 )
 
 object BookmarksStore {
@@ -30,7 +33,10 @@ object BookmarksStore {
                     page = o.optInt("p", 0),
                     seriesTitle = o.optString("st", ""),
                     sourceId = o.optString("si", "local"),
-                    at = o.optLong("at", 0L)
+                    at = o.optLong("at", 0L),
+                    chapterUri = o.optString("cu", ""),
+                    seriesId = o.optString("s", ""),
+                    legacyChapterId = o.optString("li", "")
                 ))
             }
         }
@@ -47,6 +53,9 @@ object BookmarksStore {
                 put("st", it.seriesTitle)
                 put("si", it.sourceId)
                 put("at", it.at)
+                put("cu", it.chapterUri)
+                put("s", it.seriesId)
+                put("li", it.legacyChapterId)
             })
         }
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

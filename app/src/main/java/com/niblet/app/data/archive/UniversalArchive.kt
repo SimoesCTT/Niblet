@@ -16,7 +16,7 @@ class UniversalArchive(
 
         return when {
             ext in setOf("cbz", "zip") -> Impl.CBZ(CbzReader(file))
-            ext in setOf("cb7", "7z") -> Impl.CB7(SevenZReader(file))
+            ext in setOf("cb7", "7z") -> Impl.CB7(SevenZReader(file, cacheDir))
             ext in setOf("cbt", "tar") -> Impl.CBT(TarReader(file))
             ext == "pdf" -> Impl.PDF(PdfReader(file))
             ext == "epub" -> Impl.EPUB(EpubReader(file))

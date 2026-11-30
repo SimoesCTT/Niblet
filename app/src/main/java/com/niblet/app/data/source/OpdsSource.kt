@@ -1,21 +1,24 @@
 package com.niblet.app.data.source
 
 import android.content.Context
-import com.niblet.app.data.archive.CbzReader
+import android.graphics.Bitmap
+import com.niblet.app.data.archive.UniversalArchive
 import com.niblet.app.data.model.Chapter
 import com.niblet.app.data.model.Series
+import com.niblet.app.util.SecureXml
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.w3c.dom.Element
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.net.URI
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
-import javax.xml.parsers.DocumentBuilderFactory
 
+/** OPDS 1.x catalog source with hardened XML parsing and RFC-style relative URL resolution. */
 data class OpdsEntry(
     val title: String,
     val id: String,
@@ -32,200 +35,274 @@ class OpdsSource(
     private val pass: String
 ) : ComicSource {
 
-    override val displayName = "OPDS: ${catalogUrl.substringAfter("://").substringBefore("/")}"
+    override val displayName = "OPDS: ${runCatching { URI(catalogUrl).host }.getOrNull() ?: catalogUrl}"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(90, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
-    private fun auth(): String? =
-        if (user.isBlank()) null else Credentials.basic(user, pass)
+    private fun auth(): String? = if (user.isBlank()) null else Credentials.basic(user, pass)
 
     private data class Feed(
         val entries: List<OpdsEntry>,
         val nextPageUrl: String?,
-        val searchUrl: String?   // template with {searchTerms}
+        val searchUrl: String?
     )
 
-    private fun fetch(url: String, searchQuery: String? = null): Feed = try {
-        val resolvedUrl = if (searchQuery != null && url.contains("{searchTerms}")) {
-            url.replace("{searchTerms}", URLEncoder.encode(searchQuery, "UTF-8"))
-        } else url
-        val req = Request.Builder()
+    private fun fetch(url: String, searchQuery: String? = null): Feed {
+        val resolvedUrl = if (searchQuery == null) url else expandSearchTemplate(url, searchQuery)
+        val parsed = URI(resolvedUrl)
+        require(parsed.scheme.equals("http", true) || parsed.scheme.equals("https", true)) {
+            "OPDS catalog links must use HTTP or HTTPS"
+        }
+        val request = Request.Builder()
             .url(resolvedUrl)
-            .apply { auth()?.let { addHeader("Authorization", it) } }
-            .header("Accept", "application/atom+xml")
+            .header("Accept", "application/atom+xml, application/xml;q=0.9, */*;q=0.5")
+            .apply { auth()?.let { header("Authorization", it) } }
             .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return Feed(emptyList(), null, null)
-            val xml = resp.body?.string() ?: return Feed(emptyList(), null, null)
-            val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder()
-                .parse(xml.byteInputStream())
-            val feedEl = doc.documentElement
-            val baseUrl = resolvedUrl.substringBeforeLast('/') + "/"
 
-            // Parse feed-level links: next (pagination), search
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("OPDS request failed: HTTP ${response.code} ${response.message}")
+            }
+            val body = response.body ?: throw IOException("OPDS server returned an empty response")
+            val document = body.byteStream().use { SecureXml.parse(it, MAX_FEED_BYTES) }
+            val root = document.documentElement
+            if (root.localName == "OpenSearchDescription" || root.nodeName.substringAfter(':') == "OpenSearchDescription") {
+                val template = SecureXml.descendants(root, "Url").firstOrNull {
+                    it.getAttribute("type").lowercase().contains("atom+xml") &&
+                        it.getAttribute("template").isNotBlank()
+                }?.getAttribute("template") ?: throw IOException("OpenSearch description has no Atom search template")
+                return Feed(emptyList(), null, resolveUrl(resolvedUrl, template))
+            }
             var nextUrl: String? = null
             var searchUrl: String? = null
-            val feedLinks = feedEl.getElementsByTagNameNS("*", "link")
-            for (i in 0 until feedLinks.length) {
-                val link = feedLinks.item(i) as Element
-                val rel = link.getAttribute("rel")
-                val type = link.getAttribute("type")
-                val href = link.getAttribute("href")
-                if (href.isBlank()) continue
-                val abs = absolutize(href, baseUrl)
-                when {
-                    rel == "next" -> nextUrl = abs
-                    rel == "search" && type.contains("atom+xml") -> searchUrl = abs
-                    rel.contains("search") && type.contains("atom+xml") -> searchUrl = abs
-                }
+
+            for (link in SecureXml.directChildren(root, "link")) {
+                val href = link.getAttribute("href").trim()
+                if (href.isEmpty()) continue
+                val absolute = resolveUrl(resolvedUrl, href)
+                val rel = link.getAttribute("rel").lowercase()
+                val type = link.getAttribute("type").lowercase()
+                if (rel == "next") nextUrl = absolute
+                if ((rel == "search" || rel.contains("search")) &&
+                    (type.contains("atom+xml") || type.contains("xml"))) searchUrl = absolute
             }
 
-            val entries = doc.getElementsByTagNameNS("*", "entry")
-            val list = (0 until entries.length).mapNotNull { i ->
-                val el = entries.item(i) as Element
-                val title = el.getElementsByTagNameNS("*", "title").item(0)?.textContent
-                    ?: return@mapNotNull null
-                val idEl = el.getElementsByTagNameNS("*", "id").item(0)?.textContent ?: title
+            val entries = SecureXml.directChildren(root, "entry").mapNotNull { element ->
+                val title = SecureXml.firstChildText(element, "title") ?: return@mapNotNull null
+                val entryId = SecureXml.firstChildText(element, "id") ?: title
                 var navUrl: String? = null
-                var acqUrl: String? = null
+                var acquisitionUrl: String? = null
                 var coverUrl: String? = null
 
-                val links = el.getElementsByTagNameNS("*", "link")
-                for (j in 0 until links.length) {
-                    val link = links.item(j) as Element
-                    val rel = link.getAttribute("rel")
-                    val type = link.getAttribute("type")
-                    val href = link.getAttribute("href")
-                    if (href.isBlank()) continue
-                    val abs = absolutize(href, baseUrl)
+                for (link in SecureXml.directChildren(element, "link")) {
+                    val href = link.getAttribute("href").trim()
+                    if (href.isEmpty()) continue
+                    val rel = link.getAttribute("rel").lowercase()
+                    val type = link.getAttribute("type").lowercase()
+                    val absolute = resolveUrl(resolvedUrl, href)
                     when {
-                        rel.contains("acquisition") && isArchiveUrl(href) -> acqUrl = abs
-                        rel == "http://opds-spec.org/image" ||
-                        rel == "http://opds-spec.org/image/thumbnail" -> coverUrl = abs
-                        type.contains("atom+xml") && rel.contains("subsection") -> navUrl = abs
-                        type.contains("atom+xml") && navUrl == null && acqUrl == null -> navUrl = abs
+                        rel.contains("acquisition") && isAcquisitionLink(href, type) ->
+                            acquisitionUrl = absolute
+                        rel.contains("image") || rel.contains("thumbnail") -> coverUrl = absolute
+                        type.contains("atom+xml") &&
+                            (rel.contains("subsection") || rel.contains("alternate")) -> navUrl = absolute
+                        type.contains("atom+xml") && navUrl == null && acquisitionUrl == null ->
+                            navUrl = absolute
                     }
                 }
-                OpdsEntry(title, idEl, navUrl, acqUrl, coverUrl)
+                OpdsEntry(title, entryId, navUrl, acquisitionUrl, coverUrl)
             }
-            Feed(list, nextUrl, searchUrl)
+            return Feed(entries, nextUrl, searchUrl)
         }
-    } catch (_: Exception) { Feed(emptyList(), null, null) }
+    }
 
-    private fun absolutize(href: String, baseUrl: String): String =
-        if (href.startsWith("http://") || href.startsWith("https://")) href
-        else if (href.startsWith("/")) {
-            val root = baseUrl.substringBefore("/", baseUrl).let {
-                // strip path: "https://host:port/foo/bar/" -> "https://host:port"
-                baseUrl.substringBefore("/").let { scheme -> scheme }
-            }
-            // Simplest: use baseUrl origin
-            val schemeAndHost = baseUrl.substringBefore("/", "https://x").let { _ ->
-                val idx = baseUrl.indexOf("://")
-                if (idx < 0) return baseUrl + href.removePrefix("/")
-                val afterScheme = baseUrl.substring(idx + 3)
-                val hostEnd = afterScheme.indexOf('/')
-                if (hostEnd < 0) baseUrl + href
-                else baseUrl.substring(0, idx + 3 + hostEnd) + href
-            }
-            schemeAndHost
-        } else baseUrl + href
+    private fun expandSearchTemplate(template: String, query: String): String {
+        val encoded = URLEncoder.encode(query, Charsets.UTF_8.name()).replace("+", "%20")
+        return template
+            .replace("{?searchTerms}", "?searchTerms=$encoded")
+            .replace("{&searchTerms}", "&searchTerms=$encoded")
+            .replace("{searchTerms}", encoded)
+    }
 
-    private fun isArchiveUrl(url: String): Boolean {
-        val u = url.lowercase()
-        return u.endsWith(".cbz") || u.endsWith(".cbr") ||
-               u.endsWith(".cb7") || u.endsWith(".cbt") ||
-               u.endsWith(".pdf") || u.endsWith(".epub")
+    private fun resolveUrl(base: String, href: String): String {
+        // URI rejects template braces, so protect placeholders while resolving the base.
+        val protected = href.replace("{", "%7B").replace("}", "%7D")
+        return URI(base).resolve(URI(protected)).toString()
+            .replace("%7B", "{").replace("%7D", "}")
+    }
+
+    private fun isAcquisitionLink(href: String, mediaType: String): Boolean {
+        val path = runCatching { URI(href).path.lowercase() }.getOrDefault(href.substringBefore('?').lowercase())
+        return ARCHIVE_EXTENSIONS.any { extension -> path.endsWith(extension) } ||
+            mediaType.substringBefore(';').trim() in ACQUISITION_MEDIA_TYPES
     }
 
     override suspend fun listSeries(): List<Series> = withContext(Dispatchers.IO) {
-        val allEntries = mutableListOf<OpdsEntry>()
-        var feed = fetch(catalogUrl)
-        allEntries.addAll(feed.entries)
-        var page = feed.nextPageUrl
-        var pagesFetched = 0
-        while (page != null && pagesFetched < 20) {
-            feed = fetch(page)
-            allEntries.addAll(feed.entries)
-            page = feed.nextPageUrl
-            pagesFetched++
+        val found = LinkedHashMap<String, OpdsEntry>()
+        var next: String? = catalogUrl
+        val visited = HashSet<String>()
+        var pages = 0
+        while (next != null && pages < MAX_CATALOG_PAGES && visited.add(next)) {
+            val feed = fetch(next)
+            feed.entries.forEach { entry ->
+                if (entry.navUrl != null && entry.acquisitionUrl == null) found.putIfAbsent(entry.id, entry)
+            }
+            next = feed.nextPageUrl
+            pages++
         }
-        allEntries.mapNotNull { e ->
-            if (e.navUrl != null && e.acquisitionUrl == null) {
-                Series(id = "$id:${e.id}", title = e.title,
-                    chapterCount = 0, sourceId = id)
-            } else null
-        }.distinctBy { it.id }.sortedBy { it.title.lowercase() }
+        found.values.map { entry ->
+            Series(id = "$id:${entry.id}", title = entry.title, chapterCount = 0, sourceId = id)
+        }.sortedBy { it.title.lowercase() }
     }
 
-    /**
-     * OPDS search. Called from SeriesDetailActivity when user types in the
-     * search box while an OPDS series is open? No — search is global. Exposed
-     * so the library can call it when the user's search text triggers OPDS.
-     */
     suspend fun search(query: String): List<OpdsEntry> = withContext(Dispatchers.IO) {
-        val feed = fetch(catalogUrl)
-        val searchUrl = feed.searchUrl ?: return@withContext emptyList()
-        fetch(searchUrl, query).entries
+        require(query.isNotBlank()) { "Search text cannot be empty" }
+        val advertised = fetch(catalogUrl).searchUrl
+            ?: throw IOException("This OPDS catalog does not advertise a search link")
+        val template = if (advertised.contains("{searchTerms}") ||
+            advertised.contains("{?searchTerms}") || advertised.contains("{&searchTerms}")) {
+            advertised
+        } else {
+            fetch(advertised).searchUrl
+                ?: throw IOException("The OPDS search descriptor has no Atom search template")
+        }
+        fetch(template, query).entries
     }
 
-    override suspend fun listChapters(seriesTitle: String): List<Chapter> =
-        withContext(Dispatchers.IO) {
-            // Find the series entry by title, then read its feed for acquisition links
-            val root = fetch(catalogUrl)
-            val match = root.entries.firstOrNull {
-                it.title == seriesTitle && it.navUrl != null
-            } ?: return@withContext emptyList()
-            val allAcq = mutableListOf<OpdsEntry>()
-            var feed = fetch(match.navUrl!!)
-            allAcq.addAll(feed.entries)
-            var page = feed.nextPageUrl
-            var pagesFetched = 0
-            while (page != null && pagesFetched < 10) {
-                feed = fetch(page)
-                allAcq.addAll(feed.entries)
-                page = feed.nextPageUrl
-                pagesFetched++
-            }
-            allAcq.mapNotNull { e ->
-                if (e.acquisitionUrl != null) {
-                    Chapter(
-                        id = "$id:${match.id}:${e.id}",
-                        title = e.title,
-                        fileUri = e.acquisitionUrl!!,
-                        seriesId = "$id:${match.id}"
-                    )
-                } else null
-            }.distinctBy { it.id }.sortedBy { it.title.lowercase() }
-        }
+    override suspend fun listChapters(seriesTitle: String): List<Chapter> = withContext(Dispatchers.IO) {
+        val match = findSeriesEntry { it.title == seriesTitle }
+            ?: throw IOException("OPDS series '$seriesTitle' was not found in the catalog")
+        chaptersFor(match)
+    }
 
-    override suspend fun readPage(chapter: Chapter, index: Int): ByteArray =
-        withContext(Dispatchers.IO) {
-            val cache = File(context.cacheDir,
-                "niblet/opds_${chapter.id.hashCode()}.cbz").apply { parentFile?.mkdirs() }
-            if (!cache.exists() || cache.length() == 0L) {
-                val req = Request.Builder()
-                    .url(chapter.fileUri)
-                    .apply { auth()?.let { addHeader("Authorization", it) } }
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("OPDS GET ${resp.code}")
-                    cache.outputStream().use { resp.body!!.byteStream().copyTo(it) }
+    override suspend fun listChapters(series: Series): List<Chapter> = withContext(Dispatchers.IO) {
+        val entryId = series.id.removePrefix("$id:")
+        val match = findSeriesEntry { it.id == entryId }
+            ?: throw IOException("OPDS series '${series.title}' is no longer available")
+        chaptersFor(match)
+    }
+
+    private fun findSeriesEntry(predicate: (OpdsEntry) -> Boolean): OpdsEntry? {
+        var next: String? = catalogUrl
+        val visited = HashSet<String>()
+        var pages = 0
+        while (next != null && pages < MAX_CATALOG_PAGES && visited.add(next)) {
+            val feed = fetch(next)
+            feed.entries.firstOrNull { it.navUrl != null && it.acquisitionUrl == null && predicate(it) }
+                ?.let { return it }
+            next = feed.nextPageUrl
+            pages++
+        }
+        return null
+    }
+
+    private fun chaptersFor(series: OpdsEntry): List<Chapter> {
+        val found = LinkedHashMap<String, OpdsEntry>()
+        var next: String? = series.navUrl
+        val visited = HashSet<String>()
+        var pages = 0
+        while (next != null && pages < MAX_CHAPTER_PAGES && visited.add(next)) {
+            val feed = fetch(next)
+            feed.entries.forEach { if (it.acquisitionUrl != null) found.putIfAbsent(it.id, it) }
+            next = feed.nextPageUrl
+            pages++
+        }
+        return found.values.map { entry ->
+            Chapter(
+                id = "$id:${series.id}:${entry.id}",
+                title = entry.title,
+                fileUri = entry.acquisitionUrl!!,
+                seriesId = "$id:${series.id}"
+            )
+        }.sortedBy { it.title.lowercase() }
+    }
+
+    private fun archiveCache(chapter: Chapter): File {
+        val extension = runCatching { URI(chapter.fileUri).path.substringAfterLast('.', "cbz") }
+            .getOrDefault("cbz").lowercase().takeIf { it.matches(Regex("[a-z0-9]{2,5}")) } ?: "cbz"
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(chapter.fileUri.toByteArray(Charsets.UTF_8))
+            .take(16).joinToString("") { "%02x".format(it) }
+        return File(context.cacheDir, "niblet/opds/$digest.$extension")
+            .apply { parentFile?.mkdirs() }
+    }
+
+    private fun ensureArchiveCached(chapter: Chapter, cache: File) {
+        if (!cache.isFile || cache.length() == 0L) downloadArchive(chapter.fileUri, cache)
+    }
+
+    override suspend fun pageCount(chapter: Chapter): Int = withContext(Dispatchers.IO) {
+        val cache = archiveCache(chapter)
+        ensureArchiveCached(chapter, cache)
+        val archive = UniversalArchive(cache, chapter.title, context.cacheDir)
+        try { archive.pageCount } finally { archive.close() }
+    }
+
+    override suspend fun readPage(chapter: Chapter, index: Int): ByteArray = withContext(Dispatchers.IO) {
+        val cache = archiveCache(chapter)
+        ensureArchiveCached(chapter, cache)
+        val archive = UniversalArchive(cache, chapter.title, context.cacheDir)
+        try {
+            val bitmap = archive.page(index)
+            java.io.ByteArrayOutputStream().use { output ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
+                bitmap.recycle()
+                output.toByteArray()
+            }
+        } finally { archive.close() }
+    }
+
+    private fun downloadArchive(url: String, destination: File) {
+        val request = Request.Builder().url(url)
+            .apply { auth()?.let { header("Authorization", it) } }
+            .build()
+        val temporary = File(destination.parentFile, destination.name + ".part")
+        try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("OPDS download failed: HTTP ${response.code}")
+                val body = response.body ?: throw IOException("OPDS download returned no content")
+                if (body.contentLength() > MAX_ARCHIVE_BYTES) throw IOException("OPDS archive exceeds the 512 MiB limit")
+                var total = 0L
+                temporary.outputStream().buffered().use { output ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            if (total > MAX_ARCHIVE_BYTES) throw IOException("OPDS archive exceeds the 512 MiB limit")
+                            output.write(buffer, 0, count)
+                        }
+                    }
                 }
             }
-            val reader = CbzReader(cache)
-            try {
-                val bmp = reader.page(index)
-                ByteArrayOutputStream().use { o ->
-                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, o)
-                    o.toByteArray()
-                }
-            } finally { reader.close() }
+            destination.delete()
+            if (!temporary.renameTo(destination)) throw IOException("Could not finalize downloaded OPDS archive")
+        } catch (error: Throwable) {
+            temporary.delete()
+            throw error
         }
+    }
 
-    override fun close() {}
+    override fun close() = Unit
+
+    companion object {
+        private const val MAX_FEED_BYTES = 8L * 1024L * 1024L
+        private const val MAX_ARCHIVE_BYTES = 512L * 1024L * 1024L
+        private const val MAX_CATALOG_PAGES = 20
+        private const val MAX_CHAPTER_PAGES = 20
+        private val ARCHIVE_EXTENSIONS = setOf(".cbz", ".cbr", ".cb7", ".cbt", ".pdf", ".epub", ".zip", ".rar", ".7z", ".tar")
+        private val ACQUISITION_MEDIA_TYPES = setOf(
+            "application/epub+zip", "application/pdf", "application/zip",
+            "application/x-cbz", "application/vnd.comicbook+zip",
+            "application/x-cbr", "application/vnd.comicbook-rar",
+            "application/x-cb7", "application/x-7z-compressed",
+            "application/x-cbt", "application/x-tar", "application/x-rar-compressed"
+        )
+    }
 }

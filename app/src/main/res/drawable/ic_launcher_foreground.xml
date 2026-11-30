@@ -5,19 +5,38 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Left radical: 亻 (person) -->
+    <!-- A bold comic page, kept inside the adaptive-icon safe zone. -->
     <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="5"
-        android:strokeLineCap="round"
-        android:fillColor="#00000000"
-        android:pathData="M40,30 L34,38 M37,42 L37,74 M37,56 L44,50"/>
+        android:fillColor="#FFF7E8"
+        android:pathData="M29,20
+            C29,17.8 30.8,16 33,16
+            H68 L83,31 V84
+            C83,86.2 81.2,88 79,88
+            H33 C30.8,88 29,86.2 29,84 Z"/>
 
-    <!-- Right component: 二 (two horizontal strokes) -->
+    <!-- Folded page corner. -->
     <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="5"
-        android:strokeLineCap="round"
-        android:fillColor="#00000000"
-        android:pathData="M52,42 L74,42 M48,66 L78,66"/>
+        android:fillColor="#D9D0C2"
+        android:pathData="M68,16 V28 C68,30.2 69.8,32 72,32 H83 Z"/>
+
+    <!-- Two upper comic panels. -->
+    <path
+        android:fillColor="#FF765E"
+        android:pathData="M37,36 H54 V53 H37 Z"/>
+    <path
+        android:fillColor="#F2C94C"
+        android:pathData="M59,36 H75 V53 H59 Z"/>
+
+    <!-- Wide lower panel with a dynamic diagonal cut. -->
+    <path
+        android:fillColor="#1F9D91"
+        android:pathData="M37,59 H75 V78 H37 Z"/>
+    <path
+        android:fillColor="#14263D"
+        android:pathData="M59,59 H64 L51,78 H46 Z"/>
+
+    <!-- Small page-detail marks. -->
+    <path
+        android:fillColor="#14263D"
+        android:pathData="M37,28 H58 V31 H37 Z"/>
 </vector>

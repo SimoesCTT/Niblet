@@ -37,29 +37,39 @@ class ReaderActivity : AppCompatActivity() {
 
     private var webtoonAdapter: WebtoonReader? = null
     private var webtoonNextPage = 0
+    private var webtoonFirstPage = 0
     private var webtoonLoading = false
     private var webtoonPrevChapter: Chapter? = null
     private var webtoonPrevPage = -1
     private var webtoonPrevLoading = false
-    private var webtoonPrependOffset = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         b = ActivityReaderBinding.inflate(layoutInflater)
         setContentView(b.root)
 
-        val tree = TreeStore.load(this) ?: run { finish(); return }
-        source = LocalFolderSource(this, tree)
+        val sourceId = intent.getStringExtra("source_id") ?: "local"
+        val library = TreeStore.findBySourceId(this, sourceId) ?: run { finish(); return }
+        source = LocalFolderSource(this, library.treeUri, library.id)
+        val chapterUri = intent.getStringExtra("chapter_uri")
+        if (chapterUri.isNullOrBlank()) {
+            android.widget.Toast.makeText(this, "This reading entry needs to be reopened from its library", android.widget.Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         chapter = Chapter(
-            id = intent.getStringExtra("chapter_id")!!,
+            id = intent.getStringExtra("chapter_id") ?: run { finish(); return },
             title = intent.getStringExtra("chapter_title") ?: "",
-            fileUri = intent.getStringExtra("chapter_uri")!!,
-            seriesId = ""
+            fileUri = chapterUri,
+            seriesId = intent.getStringExtra("series_id") ?: "",
+            legacyId = intent.getStringExtra("legacy_chapter_id")
         )
         seriesTitle = intent.getStringExtra("series_title") ?: ""
+        val legacyPage = chapter.legacyId?.let { ProgressStore.loadPage(this, it) } ?: 0
         pageIndex = intent.getIntExtra("start_page", -1).takeIf { it >= 0 }
-            ?: ProgressStore.loadPage(this, chapter.id)
+            ?: ProgressStore.loadPage(this, chapter.id).takeIf { it > 0 } ?: legacyPage
         val cachedPageCount = PageCountStore.load(this, chapter.id)
+            .takeIf { it > 0 } ?: chapter.legacyId?.let { PageCountStore.load(this, it) } ?: -1
         if (cachedPageCount > 0) pageCount = cachedPageCount
 
         val prevId = intent.getStringExtra("prev_id")
@@ -67,7 +77,9 @@ class ReaderActivity : AppCompatActivity() {
         val prevUri = intent.getStringExtra("prev_uri")
         if (prevId != null && prevTitle != null && prevUri != null) {
             webtoonPrevChapter = Chapter(
-                id = prevId, title = prevTitle, fileUri = prevUri, seriesId = "")
+                id = prevId, title = prevTitle, fileUri = prevUri,
+                seriesId = intent.getStringExtra("series_id") ?: "",
+                legacyId = intent.getStringExtra("prev_legacy_id"))
         }
 
         val dir = PerSeriesStore.effective(this, seriesTitle)
@@ -101,6 +113,7 @@ class ReaderActivity : AppCompatActivity() {
         b.webtoon.adapter = webtoonAdapter
         b.webtoon.setOnLongClickListener { showMenu(); true }
         webtoonNextPage = pageIndex
+        webtoonFirstPage = pageIndex
         webtoonPrevChapter?.let { c ->
             // find the last page index of prev chapter by probing
             // for simplicity, start at a generous guess and walk back on failure
@@ -112,9 +125,13 @@ class ReaderActivity : AppCompatActivity() {
     private fun loadMoreWebtoon() {
         if (webtoonLoading) return
         webtoonLoading = true
-        val adapter = webtoonAdapter ?: return
+        val adapter = webtoonAdapter ?: run { webtoonLoading = false; return }
+        if (pageCount != Int.MAX_VALUE && webtoonNextPage >= pageCount) {
+            webtoonLoading = false
+            return
+        }
         lifecycleScope.launch {
-            val key = "${chapter.id}:$webtoonNextPage"
+            val key = "${chapter.id}:$webtoonNextPage:webtoon"
             val bmp = PageLoader.get(key) ?: run {
                 val bytes = runCatching { source.readPage(chapter, webtoonNextPage) }.getOrNull()
                 if (bytes == null) {
@@ -123,12 +140,23 @@ class ReaderActivity : AppCompatActivity() {
                     PageCountStore.save(this@ReaderActivity, chapter.id, pageCount)
                     return@launch
                 }
-                val decoded = withContext(Dispatchers.Default) { PageLoader.decode(bytes) }
+                val decoded = withContext(Dispatchers.Default) {
+                    PageLoader.decode(bytes, 2L * 1024L * 1024L)
+                }
                 if (decoded != null) PageLoader.put(key, decoded)
                 decoded
             }
             if (bmp != null) {
-                adapter.append(bmp)
+                val layout = b.webtoon.layoutManager as? LinearLayoutManager
+                val firstVisible = layout?.findFirstVisibleItemPosition() ?: -1
+                val offset = if (firstVisible >= 0) layout?.findViewByPosition(firstVisible)?.top ?: 0 else 0
+                val droppedFirst = adapter.append(bmp)
+                if (droppedFirst) {
+                    webtoonFirstPage++
+                    if (firstVisible >= 0) {
+                        layout?.scrollToPositionWithOffset((firstVisible - 1).coerceAtLeast(0), offset)
+                    }
+                }
                 pageIndex = webtoonNextPage
                 ProgressStore.savePage(this@ReaderActivity, chapter.id, pageIndex)
                 webtoonNextPage++
@@ -141,23 +169,22 @@ class ReaderActivity : AppCompatActivity() {
 
     private fun loadPrevWebtoon() {
         if (webtoonPrevLoading) return
+        if (webtoonFirstPage > 0) {
+            loadEarlierWebtoonPage()
+            return
+        }
         val prev = webtoonPrevChapter ?: return
         val adapter = webtoonAdapter ?: return
         if (adapter.size() == 0) return
         webtoonPrevLoading = true
         lifecycleScope.launch {
             val lm = b.webtoon.layoutManager as? LinearLayoutManager
-            val insertPos = 0
             if (webtoonPrevPage < 0) {
                 val cached = PageCountStore.load(this@ReaderActivity, prev.id)
-                val found = if (cached > 0) cached - 1 else {
-                    var f = -1
-                    for (p in 999 downTo 0) {
-                        val bytes = runCatching { source.readPage(prev, p) }.getOrNull()
-                        if (bytes != null) { f = p; break }
-                    }
-                    f
-                }
+                val count = if (cached > 0) cached else
+                    runCatching { source.pageCount(prev) }.getOrNull() ?: 0
+                if (count > 0) PageCountStore.save(this@ReaderActivity, prev.id, count)
+                val found = count - 1
                 if (found < 0) {
                     webtoonPrevChapter = null
                     webtoonPrevLoading = false
@@ -165,7 +192,7 @@ class ReaderActivity : AppCompatActivity() {
                 }
                 webtoonPrevPage = found
             }
-            val key = "${prev.id}:$webtoonPrevPage"
+            val key = "${prev.id}:$webtoonPrevPage:webtoon"
             val bmp = PageLoader.get(key) ?: run {
                 val bytes = runCatching { source.readPage(prev, webtoonPrevPage) }.getOrNull()
                 if (bytes == null) {
@@ -173,19 +200,57 @@ class ReaderActivity : AppCompatActivity() {
                     webtoonPrevLoading = false
                     return@launch
                 }
-                val decoded = withContext(Dispatchers.Default) { PageLoader.decode(bytes) }
+                val decoded = withContext(Dispatchers.Default) {
+                    PageLoader.decode(bytes, 2L * 1024L * 1024L)
+                }
                 if (decoded != null) PageLoader.put(key, decoded)
                 decoded
             }
             if (bmp != null) {
-                adapter.prepend(bmp)
-                // preserve scroll position: the current first visible item is now at pos+1
-                lm?.scrollToPositionWithOffset(insertPos + 1, 0)
+                val firstVisible = lm?.findFirstVisibleItemPosition() ?: 0
+                val offset = lm?.findViewByPosition(firstVisible)?.top ?: 0
+                val droppedLast = adapter.prepend(bmp)
+                if (droppedLast) webtoonNextPage = (webtoonNextPage - 1).coerceAtLeast(0)
+                // Keep the previously visible page in the same viewport position.
+                lm?.scrollToPositionWithOffset(firstVisible + 1, offset)
                 webtoonPrevPage--
                 if (webtoonPrevPage < 0) {
                     // move to chapter before prev
                     webtoonPrevChapter = null
                 }
+            }
+            webtoonPrevLoading = false
+        }
+    }
+
+    private fun loadEarlierWebtoonPage() {
+        if (webtoonPrevLoading || webtoonFirstPage <= 0) return
+        val adapter = webtoonAdapter ?: return
+        if (adapter.size() == 0) return
+        webtoonPrevLoading = true
+        lifecycleScope.launch {
+            val targetPage = webtoonFirstPage - 1
+            val key = "${chapter.id}:$targetPage:webtoon"
+            val bmp = PageLoader.get(key) ?: run {
+                val bytes = runCatching { source.readPage(chapter, targetPage) }.getOrNull()
+                if (bytes == null) {
+                    webtoonPrevLoading = false
+                    return@launch
+                }
+                val decoded = withContext(Dispatchers.Default) {
+                    PageLoader.decode(bytes, 2L * 1024L * 1024L)
+                }
+                if (decoded != null) PageLoader.put(key, decoded)
+                decoded
+            }
+            if (bmp != null) {
+                val layout = b.webtoon.layoutManager as? LinearLayoutManager
+                val firstVisible = layout?.findFirstVisibleItemPosition() ?: 0
+                val offset = layout?.findViewByPosition(firstVisible)?.top ?: 0
+                val droppedLast = adapter.prepend(bmp)
+                webtoonFirstPage = targetPage
+                if (droppedLast) webtoonNextPage = (webtoonNextPage - 1).coerceAtLeast(0)
+                layout?.scrollToPositionWithOffset(firstVisible + 1, offset)
             }
             webtoonPrevLoading = false
         }
@@ -235,8 +300,11 @@ class ReaderActivity : AppCompatActivity() {
                         chapterTitle = chapter.title,
                         page = pageIndex,
                         seriesTitle = seriesTitle,
-                        sourceId = "local",
-                        at = System.currentTimeMillis()))
+                        sourceId = source.id,
+                        at = System.currentTimeMillis(),
+                        chapterUri = chapter.fileUri,
+                        seriesId = chapter.seriesId,
+                        legacyChapterId = chapter.legacyId ?: ""))
                     3 -> sleep.start(15 * 60_000L,
                         onTick = { updateTitle() }, onFire = { finish() })
                     4 -> sleep.start(30 * 60_000L,
@@ -314,6 +382,7 @@ class ReaderActivity : AppCompatActivity() {
                 if (PerSeriesStore.effective(this, seriesTitle) == SettingsStore.Direction.WEBTOON) {
                     webtoonAdapter?.clear()
                     webtoonNextPage = pageIndex
+                    webtoonFirstPage = pageIndex
                     loadMoreWebtoon()
                 } else {
                     lifecycleScope.launch { loadSingle() }
@@ -384,7 +453,10 @@ class ReaderActivity : AppCompatActivity() {
             putExtra("chapter_id", id)
             putExtra("chapter_title", titleStr)
             putExtra("chapter_uri", uri)
+            putExtra("legacy_chapter_id", intent.getStringExtra("next_legacy_id"))
             putExtra("series_title", seriesTitle)
+            putExtra("source_id", source.id)
+            putExtra("series_id", chapter.seriesId)
         })
         finish()
     }
@@ -397,7 +469,10 @@ class ReaderActivity : AppCompatActivity() {
             putExtra("chapter_id", id)
             putExtra("chapter_title", titleStr)
             putExtra("chapter_uri", uri)
+            putExtra("legacy_chapter_id", intent.getStringExtra("prev_legacy_id"))
             putExtra("series_title", seriesTitle)
+            putExtra("source_id", source.id)
+            putExtra("series_id", chapter.seriesId)
         })
         finish()
     }
@@ -408,6 +483,8 @@ class ReaderActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy(); sleep.stop(); source.close()
+        sleep.stop()
+        if (::source.isInitialized) source.close()
+        super.onDestroy()
     }
 }

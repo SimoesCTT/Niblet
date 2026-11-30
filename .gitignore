@@ -9,3 +9,9 @@ captures/
 .DS_Store
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+signing.properties

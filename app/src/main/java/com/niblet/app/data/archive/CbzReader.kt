@@ -1,7 +1,6 @@
 package com.niblet.app.data.archive
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.zip.ZipFile
@@ -22,10 +21,10 @@ class CbzReader(private val file: File) {
 
     suspend fun page(index: Int): Bitmap = withContext(Dispatchers.IO) {
         require(index in entries.indices) { "page $index out of range" }
-        val entry = zip.getEntry(entries[index])
-        zip.getInputStream(entry).use { input ->
-            BitmapFactory.decodeStream(input) ?: error("decode failed: ${entries[index]}")
-        }
+        val name = entries[index]
+        val entry = zip.getEntry(name) ?: error("archive entry disappeared: $name")
+        require(entry.size in 1..(128L * 1024L * 1024L)) { "Image entry is too large or empty: $name" }
+        BitmapDecoder.decodeStream({ zip.getInputStream(entry) }, name)
     }
 
     fun close() { zip.close() }

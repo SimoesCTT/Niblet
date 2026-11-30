@@ -1,7 +1,7 @@
 package com.niblet.app.reader
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import com.niblet.app.data.archive.BitmapDecoder
 import android.util.LruCache
 
 object PageLoader {
@@ -13,8 +13,6 @@ object PageLoader {
     fun put(key: String, bmp: Bitmap) { mem.put(key, bmp) }
     fun clear() { mem.evictAll() }
 
-    fun decode(bytes: ByteArray): Bitmap? {
-        val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-    }
+    fun decode(bytes: ByteArray, maxDecodedPixels: Long = 16L * 1024L * 1024L): Bitmap? =
+        runCatching { BitmapDecoder.decodeBytes(bytes, "reader page", maxDecodedPixels) }.getOrNull()
 }

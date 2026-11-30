@@ -11,5 +11,6 @@ data class Chapter(
     val id: String,
     val title: String,
     val fileUri: String,
-    val seriesId: String
+    val seriesId: String,
+    val legacyId: String? = null
 )

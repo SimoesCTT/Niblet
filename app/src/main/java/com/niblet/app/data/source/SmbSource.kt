@@ -13,6 +13,7 @@ import com.hierynomus.smbj.share.DiskShare
 import com.niblet.app.data.archive.UniversalArchive
 import com.niblet.app.data.model.Chapter
 import com.niblet.app.data.model.Series
+import com.niblet.app.util.LimitedOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -77,31 +78,55 @@ class SmbSource(
             }.sortedBy { it.title.lowercase() }
         }
 
+    private fun archiveCache(chapter: Chapter) = java.io.File(
+        context.cacheDir, "niblet/smb_${chapter.id.hashCode()}.cbz"
+    ).apply { parentFile?.mkdirs() }
+
+    private fun ensureArchiveCached(chapter: Chapter, cache: java.io.File) {
+        ensure()
+        if (cache.isFile && cache.length() > 0L) return
+        val remote = share!!.openFile(
+            chapter.fileUri,
+            EnumSet.of(AccessMask.GENERIC_READ),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OPEN,
+            null
+        )
+        val temporary = java.io.File(cache.parentFile, cache.name + ".part")
+        try {
+            temporary.outputStream().use { rawOutput ->
+                val bounded = LimitedOutputStream(rawOutput, MAX_ARCHIVE_BYTES, "SMB archive")
+                remote.inputStream.use { input -> input.copyTo(bounded, 64 * 1024) }
+            }
+            cache.delete()
+            if (!temporary.renameTo(cache)) error("Could not finalize SMB archive download")
+        } finally {
+            remote.close()
+            temporary.delete()
+        }
+    }
+
+    override suspend fun pageCount(chapter: Chapter): Int = withContext(Dispatchers.IO) {
+        val cache = archiveCache(chapter)
+        ensureArchiveCached(chapter, cache)
+        val archive = UniversalArchive(cache, chapter.title, context.cacheDir)
+        try { archive.pageCount } finally { archive.close() }
+    }
+
     override suspend fun readPage(chapter: Chapter, index: Int): ByteArray =
         withContext(Dispatchers.IO) {
-            ensure()
-            val cache = java.io.File(context.cacheDir,
-                "niblet/smb_${chapter.id.hashCode()}.cbz").apply { parentFile?.mkdirs() }
-            if (!cache.exists() || cache.length() == 0L) {
-                val remote = share!!.openFile(
-                    chapter.fileUri,
-                    EnumSet.of(AccessMask.GENERIC_READ),
-                    null,
-                    SMB2ShareAccess.ALL,
-                    SMB2CreateDisposition.FILE_OPEN,
-                    null)
-                try {
-                    remote.inputStream.use { i -> cache.outputStream().use { i.copyTo(it) } }
-                } finally { remote.close() }
-            }
-            val u = UniversalArchive(cache, chapter.title, context.cacheDir)
+            val cache = archiveCache(chapter)
+            ensureArchiveCached(chapter, cache)
+            val archive = UniversalArchive(cache, chapter.title, context.cacheDir)
             try {
-                val bmp = u.page(index)
-                ByteArrayOutputStream().use { o ->
-                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, o)
-                    o.toByteArray()
+                val bitmap = archive.page(index)
+                ByteArrayOutputStream().use { output ->
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output)
+                    bitmap.recycle()
+                    output.toByteArray()
                 }
-            } finally { u.close() }
+            } finally { archive.close() }
         }
 
     override fun close() {
@@ -109,6 +134,8 @@ class SmbSource(
         runCatching { conn?.close() }; runCatching { client?.close() }
         share = null; session = null; conn = null; client = null
     }
+
+    companion object { private const val MAX_ARCHIVE_BYTES = 512L * 1024L * 1024L }
 
     private fun isArchive(n: String?): Boolean {
         val s = n?.lowercase() ?: return false

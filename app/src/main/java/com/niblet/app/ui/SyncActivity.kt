@@ -20,10 +20,15 @@ class SyncActivity : AppCompatActivity() {
         setContentView(b.root)
         title = "Sync"
 
-        if (SyncStore.isConfigured(this)) {
+        val configured = runCatching { SyncStore.isConfigured(this) }
+            .getOrElse {
+                snack("Secure storage unavailable. Sync credentials cannot be accessed.")
+                false
+            }
+        if (configured) {
             b.configGroup.visibility = View.GONE
             b.actionGroup.visibility = View.VISIBLE
-            b.configuredUrl.text = SyncStore.urlOf(this)
+            b.configuredUrl.text = runCatching { SyncStore.urlOf(this) }.getOrDefault("")
         } else {
             b.configGroup.visibility = View.VISIBLE
             b.actionGroup.visibility = View.GONE
@@ -36,9 +41,14 @@ class SyncActivity : AppCompatActivity() {
             }
             val user = b.userInput.editText?.text?.toString().orEmpty()
             val pass = b.passInput.editText?.text?.toString().orEmpty()
-            SyncStore.configure(this, url, user, pass)
-            snack("Sync configured")
-            recreate()
+            runCatching { SyncStore.configure(this, url, user, pass) }
+                .onSuccess {
+                    snack("Sync configured")
+                    recreate()
+                }
+                .onFailure {
+                    snack("Secure storage unavailable. Sync credentials were not saved.")
+                }
         }
 
         b.uploadButton.setOnClickListener {
@@ -56,9 +66,12 @@ class SyncActivity : AppCompatActivity() {
         }
 
         b.clearButton.setOnClickListener {
-            SyncStore.clear(this)
-            snack("Cleared")
-            recreate()
+            runCatching { SyncStore.clear(this) }
+                .onSuccess {
+                    snack("Cleared")
+                    recreate()
+                }
+                .onFailure { snack("Could not clear encrypted sync credentials.") }
         }
     }
 

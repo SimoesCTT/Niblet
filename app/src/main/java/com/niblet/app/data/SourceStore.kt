@@ -7,7 +7,7 @@ import org.json.JSONObject
 data class NetworkSource(
     val id: String,
     val displayName: String,
-    val kind: String  // SMB, SFTP, WEBDAV
+    val kind: String  // SMB, SFTP, WEBDAV, OPDS
 )
 
 object SourceStore {
@@ -46,9 +46,13 @@ object SourceStore {
     }
 
     fun remove(ctx: Context, id: String) {
+        // Remove encrypted secrets first. If Keystore access fails, retain the source
+        // record so the user can retry instead of orphaning inaccessible credentials.
+        SecureStore.removeAll(
+            ctx,
+            listOf("host", "port", "user", "password", "share", "path", "url", "fingerprint")
+                .map { "src:$id:$it" }
+        )
         save(ctx, load(ctx).filterNot { it.id == id })
-        listOf("host","port","user","password","share","path","url").forEach {
-            SecureStore.remove(ctx, "src:$id:$it")
-        }
     }
 }

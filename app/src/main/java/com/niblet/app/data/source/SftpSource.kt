@@ -7,6 +7,7 @@ import com.jcraft.jsch.Session
 import com.niblet.app.data.archive.UniversalArchive
 import com.niblet.app.data.model.Chapter
 import com.niblet.app.data.model.Series
+import com.niblet.app.util.LimitedOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -19,7 +20,8 @@ class SftpSource(
     private val port: Int,
     private val user: String,
     private val pass: String,
-    private val basePath: String
+    private val basePath: String,
+    private val hostKeyFingerprint: String
 ) : ComicSource {
 
     override val displayName = "SFTP: $host:$port"
@@ -29,14 +31,29 @@ class SftpSource(
 
     private fun ensure() {
         if (ch?.isConnected == true) return
+        require(hostKeyFingerprint.isNotBlank()) {
+            "SFTP host key is not pinned. Add the server's verified SHA-256 fingerprint to this source."
+        }
         val j = JSch()
+        j.setHostKeyRepository(PinnedHostKeyRepository(hostKeyFingerprint))
         val s = j.getSession(user, host, port)
         s.setPassword(pass)
-        s.setConfig("StrictHostKeyChecking", "no")
-        s.connect(10_000)
-        session = s
-        ch = s.openChannel("sftp") as ChannelSftp
-        ch!!.connect()
+        s.setConfig("StrictHostKeyChecking", "yes")
+        try {
+            s.connect(10_000)
+            val channel = s.openChannel("sftp") as ChannelSftp
+            try {
+                channel.connect(10_000)
+                session = s
+                ch = channel
+            } catch (error: Exception) {
+                runCatching { channel.disconnect() }
+                throw error
+            }
+        } catch (error: Exception) {
+            runCatching { s.disconnect() }
+            throw error
+        }
     }
 
     override suspend fun listSeries(): List<Series> = withContext(Dispatchers.IO) {
@@ -81,28 +98,51 @@ class SftpSource(
             }.sortedBy { it.title.lowercase() }
         }
 
+    private fun archiveCache(chapter: Chapter) = java.io.File(
+        context.cacheDir, "niblet/sftp_${chapter.id.hashCode()}.cbz"
+    ).apply { parentFile?.mkdirs() }
+
+    private fun ensureArchiveCached(chapter: Chapter, cache: java.io.File) {
+        ensure()
+        if (cache.isFile && cache.length() > 0L) return
+        val temporary = java.io.File(cache.parentFile, cache.name + ".part")
+        try {
+            temporary.outputStream().use { output ->
+                ch!!.get(chapter.fileUri, LimitedOutputStream(output, MAX_ARCHIVE_BYTES, "SFTP archive"))
+            }
+            cache.delete()
+            if (!temporary.renameTo(cache)) error("Could not finalize SFTP archive download")
+        } finally { temporary.delete() }
+    }
+
+    override suspend fun pageCount(chapter: Chapter): Int = withContext(Dispatchers.IO) {
+        val cache = archiveCache(chapter)
+        ensureArchiveCached(chapter, cache)
+        val archive = UniversalArchive(cache, chapter.title, context.cacheDir)
+        try { archive.pageCount } finally { archive.close() }
+    }
+
     override suspend fun readPage(chapter: Chapter, index: Int): ByteArray =
         withContext(Dispatchers.IO) {
-            ensure()
-            val cache = java.io.File(context.cacheDir,
-                "niblet/sftp_${chapter.id.hashCode()}.cbz").apply { parentFile?.mkdirs() }
-            if (!cache.exists() || cache.length() == 0L) {
-                ch!!.get(chapter.fileUri, cache.absolutePath)
-            }
-            val u = UniversalArchive(cache, chapter.title, context.cacheDir)
+            val cache = archiveCache(chapter)
+            ensureArchiveCached(chapter, cache)
+            val archive = UniversalArchive(cache, chapter.title, context.cacheDir)
             try {
-                val bmp = u.page(index)
-                ByteArrayOutputStream().use { o ->
-                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, o)
-                    o.toByteArray()
+                val bitmap = archive.page(index)
+                ByteArrayOutputStream().use { output ->
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output)
+                    bitmap.recycle()
+                    output.toByteArray()
                 }
-            } finally { u.close() }
+            } finally { archive.close() }
         }
 
     override fun close() {
         runCatching { ch?.disconnect() }; runCatching { session?.disconnect() }
         ch = null; session = null
     }
+
+    companion object { private const val MAX_ARCHIVE_BYTES = 512L * 1024L * 1024L }
 
     private fun isArchive(n: String?): Boolean {
         val s = n?.lowercase() ?: return false

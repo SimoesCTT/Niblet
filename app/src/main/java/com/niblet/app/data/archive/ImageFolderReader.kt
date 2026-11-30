@@ -1,7 +1,6 @@
 package com.niblet.app.data.archive
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -20,8 +19,7 @@ class ImageFolderReader(private val folder: File) {
 
     suspend fun page(index: Int): Bitmap = withContext(Dispatchers.IO) {
         require(index in pages.indices) { "page $index out of range" }
-        BitmapFactory.decodeFile(pages[index].absolutePath)
-            ?: error("decode failed: ${pages[index].name}")
+        BitmapDecoder.decodeFile(pages[index])
     }
 
     fun close() {}

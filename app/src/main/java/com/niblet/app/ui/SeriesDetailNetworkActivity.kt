@@ -5,8 +5,10 @@ import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.google.android.material.snackbar.Snackbar
 import com.niblet.app.data.SourceStore
 import com.niblet.app.data.model.Chapter
+import com.niblet.app.data.model.Series
 import com.niblet.app.data.source.SourceManager
 import com.niblet.app.databinding.ActivitySeriesDetailBinding
 import kotlinx.coroutines.launch
@@ -17,6 +19,7 @@ class SeriesDetailNetworkActivity : AppCompatActivity() {
     private lateinit var adapter: ChapterAdapter
     private lateinit var sourceId: String
     private lateinit var titleStr: String
+    private lateinit var seriesId: String
     private var chapters: List<Chapter> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -26,6 +29,7 @@ class SeriesDetailNetworkActivity : AppCompatActivity() {
 
         sourceId = intent.getStringExtra("source_id")!!
         titleStr = intent.getStringExtra("series_title")!!
+        seriesId = intent.getStringExtra("series_id") ?: titleStr
         title = titleStr
 
         adapter = ChapterAdapter { openChapter(it) }
@@ -37,11 +41,23 @@ class SeriesDetailNetworkActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
-            val src = SourceManager.open(this@SeriesDetailNetworkActivity, ns) ?: return@launch
-            runCatching { src.listChapters(titleStr) }.onSuccess {
-                chapters = it
-                adapter.submit(it)
-            }
+            val src = runCatching { SourceManager.open(this@SeriesDetailNetworkActivity, ns) }
+                .getOrElse {
+                    Snackbar.make(b.root, "Could not open source: ${it.message}", Snackbar.LENGTH_LONG).show()
+                    return@launch
+                } ?: run {
+                    Snackbar.make(b.root, "Unsupported network source type", Snackbar.LENGTH_LONG).show()
+                    return@launch
+                }
+            runCatching { src.listChapters(Series(seriesId, titleStr, 0, sourceId)) }
+                .onSuccess {
+                    chapters = it
+                    adapter.submit(it)
+                    if (it.isEmpty()) Snackbar.make(b.root, "No chapters were returned by this source", Snackbar.LENGTH_LONG).show()
+                }
+                .onFailure {
+                    Snackbar.make(b.root, "Could not load chapters: ${it.message}", Snackbar.LENGTH_LONG).show()
+                }
         }
     }
 

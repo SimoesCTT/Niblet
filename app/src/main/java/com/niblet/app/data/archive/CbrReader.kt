@@ -1,7 +1,6 @@
 package com.niblet.app.data.archive
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import com.github.junrar.Archive
 import com.github.junrar.rarfile.FileHeader
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +9,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 class CbrReader(private val file: File) {
+    private companion object { const val MAX_IMAGE_BYTES = 128 * 1024 * 1024 }
 
     private val archive = Archive(file)
 
@@ -23,14 +23,24 @@ class CbrReader(private val file: File) {
     suspend fun page(index: Int): Bitmap = withContext(Dispatchers.IO) {
         require(index in headers.indices) { "page $index out of range" }
         val h = headers[index]
-        val out = ByteArrayOutputStream()
+        val out = LimitedByteArrayOutputStream(MAX_IMAGE_BYTES)
         archive.extractFile(h, out)
-        val bytes = out.toByteArray()
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            ?: error("decode failed: ${h.fileNameString}")
+        BitmapDecoder.decodeBytes(out.toByteArray(), h.fileNameString)
     }
 
     fun close() { runCatching { archive.close() } }
+
+    private class LimitedByteArrayOutputStream(private val limit: Int) : ByteArrayOutputStream() {
+        override fun write(b: Int) {
+            if (count >= limit) throw IllegalStateException("RAR image exceeds the 128 MiB limit")
+            super.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (count.toLong() + len > limit) throw IllegalStateException("RAR image exceeds the 128 MiB limit")
+            super.write(b, off, len)
+        }
+    }
 
     private fun isImage(n: String): Boolean {
         val s = n.lowercase()

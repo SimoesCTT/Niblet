@@ -1,0 +1,5 @@
+<resources>
+    <dimen name="library_tab_min_height">36dp</dimen>
+    <dimen name="library_tab_horizontal_padding">14dp</dimen>
+    <dimen name="library_tab_gap">6dp</dimen>
+</resources>

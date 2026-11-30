@@ -25,7 +25,8 @@ object SourceManager {
                 SecureStore.get(context, "src:${s.id}:port").toIntOrNull() ?: 22,
                 SecureStore.get(context, "src:${s.id}:user"),
                 SecureStore.get(context, "src:${s.id}:password"),
-                SecureStore.get(context, "src:${s.id}:path")
+                SecureStore.get(context, "src:${s.id}:path"),
+                SecureStore.get(context, "src:${s.id}:fingerprint")
             )
             "WEBDAV" -> WebDavSource(
                 context, s.id,
@@ -43,6 +44,10 @@ object SourceManager {
         }
         if (impl != null) open[s.id] = impl
         return impl
+    }
+
+    fun close(id: String) {
+        open.remove(id)?.let { runCatching { it.close() } }
     }
 
     fun closeAll() {

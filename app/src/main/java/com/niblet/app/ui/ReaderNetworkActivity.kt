@@ -37,6 +37,7 @@ class ReaderNetworkActivity : AppCompatActivity() {
 
     private var webtoonAdapter: WebtoonReader? = null
     private var webtoonNextPage = 0
+    private var webtoonFirstPage = 0
     private var webtoonLoading = false
     private var webtoonPrevChapter: Chapter? = null
     private var webtoonPrevPage = -1
@@ -55,6 +56,12 @@ class ReaderNetworkActivity : AppCompatActivity() {
             seriesId = ""
         )
         seriesTitle = intent.getStringExtra("series_title") ?: ""
+        val prevId = intent.getStringExtra("prev_id")
+        val prevTitle = intent.getStringExtra("prev_title")
+        val prevUri = intent.getStringExtra("prev_uri")
+        if (prevId != null && prevTitle != null && prevUri != null) {
+            webtoonPrevChapter = Chapter(prevId, prevTitle, prevUri, "")
+        }
         pageIndex = intent.getIntExtra("start_page", -1).takeIf { it >= 0 }
             ?: ProgressStore.loadPage(this, chapter.id)
         val cachedPageCount = PageCountStore.load(this, chapter.id)
@@ -86,27 +93,49 @@ class ReaderNetworkActivity : AppCompatActivity() {
         b.webtoon.adapter = webtoonAdapter
         b.webtoon.setOnLongClickListener { showMenu(); true }
         webtoonNextPage = pageIndex
+        webtoonFirstPage = pageIndex
         loadMore()
     }
 
     private fun loadMore() {
         if (webtoonLoading) return
         webtoonLoading = true
-        val adapter = webtoonAdapter ?: return
+        val adapter = webtoonAdapter ?: run { webtoonLoading = false; return }
+        if (pageCount != Int.MAX_VALUE && webtoonNextPage >= pageCount) {
+            webtoonLoading = false
+            return
+        }
         lifecycleScope.launch {
             val ns = SourceStore.load(this@ReaderNetworkActivity).firstOrNull { it.id == sourceId }
-            val src = ns?.let { SourceManager.open(this@ReaderNetworkActivity, it) }
+            val src = ns?.let {
+                runCatching { SourceManager.open(this@ReaderNetworkActivity, it) }.getOrNull()
+            }
             if (src == null) { webtoonLoading = false; return@launch }
-            val key = "${chapter.id}:$webtoonNextPage"
+            val key = "${chapter.id}:$webtoonNextPage:webtoon"
             val bmp = PageLoader.get(key) ?: run {
                 val bytes = runCatching { src.readPage(chapter, webtoonNextPage) }.getOrNull()
-                if (bytes == null) { webtoonLoading = false; return@launch }
-                val decoded = withContext(Dispatchers.Default) { PageLoader.decode(bytes) }
+                if (bytes == null) {
+                    pageCount = webtoonNextPage
+                    PageCountStore.save(this@ReaderNetworkActivity, chapter.id, pageCount)
+                    webtoonLoading = false
+                    return@launch
+                }
+                val decoded = withContext(Dispatchers.Default) {
+                    PageLoader.decode(bytes, 2L * 1024L * 1024L)
+                }
                 if (decoded != null) PageLoader.put(key, decoded)
                 decoded
             }
             if (bmp != null) {
-                adapter.append(bmp)
+                val layout = b.webtoon.layoutManager as? LinearLayoutManager
+                val firstVisible = layout?.findFirstVisibleItemPosition() ?: -1
+                val offset = if (firstVisible >= 0) layout?.findViewByPosition(firstVisible)?.top ?: 0 else 0
+                if (adapter.append(bmp)) {
+                    webtoonFirstPage++
+                    if (firstVisible >= 0) {
+                        layout?.scrollToPositionWithOffset((firstVisible - 1).coerceAtLeast(0), offset)
+                    }
+                }
                 pageIndex = webtoonNextPage
                 ProgressStore.savePage(this@ReaderNetworkActivity, chapter.id, pageIndex)
                 webtoonNextPage++
@@ -117,6 +146,10 @@ class ReaderNetworkActivity : AppCompatActivity() {
 
     private fun loadPrev() {
         if (webtoonPrevLoading) return
+        if (webtoonFirstPage > 0) {
+            loadEarlierWebtoonPage()
+            return
+        }
         val prev = webtoonPrevChapter ?: return
         val adapter = webtoonAdapter ?: return
         if (adapter.size() == 0) return
@@ -124,19 +157,17 @@ class ReaderNetworkActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val lm = b.webtoon.layoutManager as? LinearLayoutManager
             val ns = SourceStore.load(this@ReaderNetworkActivity).firstOrNull { it.id == sourceId }
-            val src = ns?.let { SourceManager.open(this@ReaderNetworkActivity, it) }
+            val src = ns?.let {
+                runCatching { SourceManager.open(this@ReaderNetworkActivity, it) }.getOrNull()
+            }
             if (src == null) { webtoonPrevLoading = false; return@launch }
 
             if (webtoonPrevPage < 0) {
                 val cached = PageCountStore.load(this@ReaderNetworkActivity, prev.id)
-                val found = if (cached > 0) cached - 1 else {
-                    var f = -1
-                    for (p in 999 downTo 0) {
-                        val bytes = runCatching { src.readPage(prev, p) }.getOrNull()
-                        if (bytes != null) { f = p; break }
-                    }
-                    f
-                }
+                val count = if (cached > 0) cached else
+                    runCatching { src.pageCount(prev) }.getOrNull() ?: 0
+                if (count > 0) PageCountStore.save(this@ReaderNetworkActivity, prev.id, count)
+                val found = count - 1
                 if (found < 0) {
                     webtoonPrevChapter = null
                     webtoonPrevLoading = false
@@ -144,7 +175,7 @@ class ReaderNetworkActivity : AppCompatActivity() {
                 }
                 webtoonPrevPage = found
             }
-            val key = "${prev.id}:$webtoonPrevPage"
+            val key = "${prev.id}:$webtoonPrevPage:webtoon"
             val bmp = PageLoader.get(key) ?: run {
                 val bytes = runCatching { src.readPage(prev, webtoonPrevPage) }.getOrNull()
                 if (bytes == null) {
@@ -152,15 +183,53 @@ class ReaderNetworkActivity : AppCompatActivity() {
                     webtoonPrevLoading = false
                     return@launch
                 }
-                val decoded = withContext(Dispatchers.Default) { PageLoader.decode(bytes) }
+                val decoded = withContext(Dispatchers.Default) {
+                    PageLoader.decode(bytes, 2L * 1024L * 1024L)
+                }
                 if (decoded != null) PageLoader.put(key, decoded)
                 decoded
             }
             if (bmp != null) {
-                adapter.prepend(bmp)
-                lm?.scrollToPositionWithOffset(1, 0)
+                val firstVisible = lm?.findFirstVisibleItemPosition() ?: 0
+                val offset = lm?.findViewByPosition(firstVisible)?.top ?: 0
+                if (adapter.prepend(bmp)) webtoonNextPage = (webtoonNextPage - 1).coerceAtLeast(0)
+                lm?.scrollToPositionWithOffset(firstVisible + 1, offset)
                 webtoonPrevPage--
                 if (webtoonPrevPage < 0) webtoonPrevChapter = null
+            }
+            webtoonPrevLoading = false
+        }
+    }
+
+    private fun loadEarlierWebtoonPage() {
+        if (webtoonPrevLoading || webtoonFirstPage <= 0) return
+        val adapter = webtoonAdapter ?: return
+        if (adapter.size() == 0) return
+        webtoonPrevLoading = true
+        lifecycleScope.launch {
+            val sourceRecord = SourceStore.load(this@ReaderNetworkActivity).firstOrNull { it.id == sourceId }
+            val src = sourceRecord?.let {
+                runCatching { SourceManager.open(this@ReaderNetworkActivity, it) }.getOrNull()
+            }
+            if (src == null) { webtoonPrevLoading = false; return@launch }
+            val targetPage = webtoonFirstPage - 1
+            val key = "${chapter.id}:$targetPage:webtoon"
+            val bmp = PageLoader.get(key) ?: run {
+                val bytes = runCatching { src.readPage(chapter, targetPage) }.getOrNull()
+                if (bytes == null) { webtoonPrevLoading = false; return@launch }
+                val decoded = withContext(Dispatchers.Default) {
+                    PageLoader.decode(bytes, 2L * 1024L * 1024L)
+                }
+                if (decoded != null) PageLoader.put(key, decoded)
+                decoded
+            }
+            if (bmp != null) {
+                val layout = b.webtoon.layoutManager as? LinearLayoutManager
+                val firstVisible = layout?.findFirstVisibleItemPosition() ?: 0
+                val offset = layout?.findViewByPosition(firstVisible)?.top ?: 0
+                if (adapter.prepend(bmp)) webtoonNextPage = (webtoonNextPage - 1).coerceAtLeast(0)
+                webtoonFirstPage = targetPage
+                layout?.scrollToPositionWithOffset(firstVisible + 1, offset)
             }
             webtoonPrevLoading = false
         }
@@ -227,7 +296,8 @@ class ReaderNetworkActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val ns = SourceStore.load(this@ReaderNetworkActivity)
                 .firstOrNull { it.id == sourceId } ?: return@launch
-            val src = SourceManager.open(this@ReaderNetworkActivity, ns) ?: return@launch
+            val src = runCatching { SourceManager.open(this@ReaderNetworkActivity, ns) }
+                .getOrNull() ?: run { title = "secure storage unavailable or source could not open"; return@launch }
 
             val key1 = "${chapter.id}:$pageIndex"
             val bmp1 = PageLoader.get(key1) ?: run {
@@ -271,7 +341,8 @@ class ReaderNetworkActivity : AppCompatActivity() {
     private suspend fun loadSingle() {
         val ns = SourceStore.load(this).firstOrNull { it.id == sourceId }
             ?: run { title = "source missing"; return }
-        val src = SourceManager.open(this, ns) ?: run { title = "open failed"; return }
+        val src = runCatching { SourceManager.open(this, ns) }
+            .getOrNull() ?: run { title = "secure storage unavailable or source could not open"; return }
         val key = "${chapter.id}:$pageIndex"
         val cached = PageLoader.get(key)
         if (cached != null) { b.reader.show(cached); updateTitle(); return }
@@ -306,5 +377,9 @@ class ReaderNetworkActivity : AppCompatActivity() {
         recreate()
     }
 
-    override fun onDestroy() { super.onDestroy(); sleep.stop() }
+    override fun onDestroy() {
+        sleep.stop()
+        SourceManager.close(sourceId)
+        super.onDestroy()
+    }
 }
