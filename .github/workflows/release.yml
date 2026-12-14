@@ -18,8 +18,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # ubuntu-latest runners ship a preinstalled Android SDK; the
+      # android-actions/setup-android step failed on these repos, so CI
+      # uses the runner SDK (Gradle fetches any missing components).
       # This APK is built with `assembleRelease`. No signing key is stored in this repository or in CI, so the attached APK is unsigned unless signing is configured locally by the maintainer; it must be signed with the maintainer's key before distribution/installation as a release build.
       - name: Build release APK
         run: ./gradlew assembleRelease
