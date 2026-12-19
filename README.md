@@ -1,5 +1,11 @@
 # Niblet
 
+
+<!-- payhip-funnel -->
+> **▶ Get Niblet ready to use:** [Buy on Payhip — instant download](https://payhip.com/b/qiIuU?utm_source=github&utm_medium=readme&utm_campaign=Niblet) · Support: amexsimoes@gmail.com
+> Prefer building from source? This repo has you covered — see the install/build docs below.
+<!-- /payhip-funnel -->
+
 *Every panel, every page, everywhere.*
 
 Niblet is a local-first Android reader for comics, manga, PDFs and EPUBs. It is designed around files and user-configured sources: no account is required, and the project declares no telemetry SDK.
